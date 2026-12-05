@@ -397,7 +397,7 @@ with st.sidebar:
         - jieba + BM25 检索
         - bge 向量 + 混合召回
         - 结构感知切分
-        - Claude 生成（可降级 Mock）
+        - DeepSeek 生成（可降级 Mock）
         - 相关度门槛防幻觉
         """
     )
@@ -406,7 +406,7 @@ with st.sidebar:
     if _llm_enabled():
         st.success(f"回答引擎：真实大模型（{ANSWER_MODEL}）+ 混合检索。")
     else:
-        st.info("回答引擎：本地检索 + Mock 演示。设置 ANTHROPIC_API_KEY 后自动切换为真实大模型。")
+        st.info("回答引擎：本地检索 + Mock 演示。设置 DEEPSEEK_API_KEY 后自动切换为真实大模型。")
 
 
 input_col, output_col = st.columns([0.92, 1.08], gap="large")

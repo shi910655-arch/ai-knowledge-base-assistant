@@ -4,14 +4,14 @@
 
 项目把「上传资料 → 文本切分 → **混合检索** → **大模型生成** → 来源展示」的知识库问答流程工具化，完整落地了 RAG（检索增强生成）的核心链路，并做了相关度门槛与优雅降级，兼顾效果与可演示性。
 
-> **稳定演示优先**：配置 `ANTHROPIC_API_KEY` 即用真实大模型生成；未配置或调用失败时自动回退本地 Mock 回答，保证任何环境下都能跑、能演示。
+> **稳定演示优先**：配置 `DEEPSEEK_API_KEY` 即用 DeepSeek 大模型生成；未配置或调用失败时自动回退本地 Mock 回答，保证任何环境下都能跑、能演示。
 
 ## 功能列表
 
 - 支持**同时上传多个** TXT / MD / PDF / DOCX 文档，跨文档统一检索，引用标明来源
 - 自动解析并按结构切分为知识片段（Word 标题样式会转成层级面包屑，支持中文「标题 1」样式；Word 表格逐行转成「表头：值」文本；TXT/MD 自动识别 UTF-8（含 BOM）、UTF-16、GBK 编码）
 - **混合检索**：BM25（字面）+ bge 向量（语义）加权召回 Top-K 相关片段
-- **真实大模型生成**：把检索片段（注明来源文档）作为上下文传给 Claude，生成「简要结论 / 依据摘要 / 建议下一步」并标出引用了哪些片段；无 API Key 或调用失败时回退 Mock
+- **真实大模型生成**：把检索片段（注明来源文档）作为上下文传给 DeepSeek，生成「简要结论 / 依据摘要 / 建议下一步」并标出引用了哪些片段；无 API Key 或调用失败时回退 Mock
 - **相关度门槛防幻觉**：检索不到足够相关的内容时，直接回答「文档中未找到相关内容」，不编造依据
 - 展示引用来源片段与相关分数，便于人工复核；标出哪些片段被回答引用、哪些因相关度不足未作为依据（只有过了门槛的片段才会交给大模型）
 - 支持最近 10 条问答历史（只保存在当前浏览器会话中，不写入磁盘；部署后多人访问时互相看不到）
@@ -28,7 +28,7 @@
                                                     │
  相关度门槛判断（语义≥0.40 或 BM25 明显命中）
    ├─ 不相关 → 回「未找到相关内容」（防幻觉，省调用）
-   └─ 相关   → 片段作为上下文 → Claude 生成结构化回答
+   └─ 相关   → 片段作为上下文 → DeepSeek 生成结构化回答
                                   └─（无 Key / 失败）→ 回退 Mock
 ```
 
@@ -40,7 +40,7 @@
 - Python / Streamlit
 - 文档解析：pypdf（PDF）、python-docx（Word）
 - 检索：jieba 分词、rank_bm25、sentence-transformers（`BAAI/bge-small-zh-v1.5`）、numpy
-- 生成：anthropic 官方 SDK（`claude-opus-5-5`，结构化输出 + 引用片段编号，拒答时服务端自动换备用模型）
+- 生成：DeepSeek API（`deepseek-flash`，通过 OpenAI 官方 SDK 调用；JSON 输出 + 引用片段编号，返回后校验字段）
 - 历史与导出：会话内历史（`st.session_state`）、Markdown 导出
 
 ## 项目结构
@@ -86,14 +86,14 @@ streamlit run app.py
 
 | 变量 | 作用 |
 |---|---|
-| `ANTHROPIC_API_KEY` | 设置后启用真实 Claude 生成；不设则用 Mock 演示（也认 `ANTHROPIC_AUTH_TOKEN`） |
-| `KB_USE_LLM=1` | 已用 `ant auth login` 登录、没有设置 API Key 时，用它启用真实大模型 |
-| `KB_MODEL` | 覆盖默认模型（默认 `claude-opus-5-5`；也可用 `claude-sonnet-5-5`、`claude-haiku-5-5` 等） |
-| `KB_EFFORT` | 思考深度 `low` / `medium` / `high` / `xhigh` / `max`（默认 `medium`） |
+| `DEEPSEEK_API_KEY` | 设置后启用 DeepSeek 生成；不设则用 Mock 演示（在 platform.deepseek.com 创建） |
+| `KB_MODEL` | 覆盖默认模型（默认 `deepseek-flash`；也可用 `deepseek-v4-pro`） |
+| `KB_THINKING=1` | 打开 DeepSeek 的思考模式（默认关闭：依据现成片段作答不需要深度推理，思考的 token 也按输出计费） |
+| `KB_BASE_URL` | 接口地址（默认 `https://api.deepseek.com`；也可换成其他兼容 OpenAI 格式的服务） |
 | `KB_TIMEOUT` | 单次请求超时秒数（默认 60） |
 | `KB_FORCE_MOCK=1` | 强制使用 Mock，便于离线演示 |
 
-大模型调用失败时（Key 无效、限流、超时、断网、模型拒答或回答被截断），页面会说明原因并回退到本地检索摘要，详细错误只写入日志。
+大模型调用失败时（Key 无效、余额不足、限流、超时、断网、回答被截断或被审核拦截），页面会说明原因并回退到本地检索摘要，详细错误只写入日志。
 
 ## 如何测试
 
