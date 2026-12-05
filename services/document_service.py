@@ -1,3 +1,4 @@
+import codecs
 import io
 import re
 from typing import List, Dict, Tuple
@@ -8,11 +9,21 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 
 
 def _read_text_bytes(raw_bytes: bytes) -> str:
-    """纯文本/Markdown：优先 UTF-8，失败退回 GBK。"""
-    try:
-        return raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw_bytes.decode("gbk", errors="ignore")
+    """纯文本/Markdown：按 BOM 识别 UTF-16，否则依次试 UTF-8、GB18030。
+
+    - utf-8-sig 会去掉 Windows 记事本写入的 BOM，否则第一行的 Markdown 标题识别不出来；
+    - UTF-16 是记事本「Unicode」编码，不先识别会被当成 GBK 解成乱码；
+    - GB18030 是 GBK 的超集，覆盖国内 Windows 常见的「ANSI」编码；
+    - 都解不了时用 U+FFFD 标出坏字节，而不是悄悄丢掉，让人能看出文件编码有问题。
+    """
+    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw_bytes.decode("utf-16")
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
 
 
 def _read_pdf(raw_bytes: bytes) -> str:
@@ -28,23 +39,72 @@ def _read_pdf(raw_bytes: bytes) -> str:
     return "\n\n".join(pages)
 
 
+def _heading_level(style_name: str) -> int:
+    """Word 段落样式对应的标题级别，不是标题时返回 0。
+
+    认英文的 Heading 1~9，也认中文的「标题 1」~「标题 9」（WPS 等生成的文档常用中文样式名）；
+    不带数字的 Title /「标题」按一级标题处理。
+    """
+    name = style_name.strip()
+    if not name.startswith(("Heading", "标题", "Title")):
+        return 0
+    digits = "".join(ch for ch in name if ch.isdigit())
+    return min(max(int(digits) if digits else 1, 1), 6)
+
+
+def _table_lines(table) -> List[str]:
+    """把 Word 表格转成逐行文本，首行当表头：每行写成「表头：值｜表头：值」。
+
+    报销标准、职级对照这类内容常放在表格里；每行自带表头，单独切成片段时也读得懂。
+    合并单元格在 python-docx 里会重复返回同一个单元格，相邻重复的只取一次。
+    """
+    grid = []
+    for row in table.rows:
+        values, last_cell = [], None
+        for cell in row.cells:
+            if cell._tc is last_cell:
+                continue
+            last_cell = cell._tc
+            values.append(" ".join(cell.text.split()))
+        if any(values):
+            grid.append(values)
+    if not grid:
+        return []
+
+    header, body = grid[0], grid[1:]
+    if not body or len(header) < 2:  # 只有一行或只有一列：没有可用的表头，逐行输出
+        return ["｜".join(v for v in row if v) for row in grid]
+
+    lines = []
+    for row in body:
+        pairs = []
+        for index, value in enumerate(row):
+            if not value:
+                continue
+            key = header[index] if index < len(header) else ""
+            pairs.append(f"{key}：{value}" if key else value)
+        if pairs:
+            lines.append("｜".join(pairs))
+    return lines
+
+
 def _read_docx(raw_bytes: bytes) -> str:
-    """DOCX：抽取段落文本，并把 Word 标题样式转成 Markdown 标题，以复用结构切分。"""
+    """DOCX：按原文顺序抽取段落和表格，并把 Word 标题样式转成 Markdown 标题，以复用结构切分。"""
     import docx
+    from docx.table import Table
 
     document = docx.Document(io.BytesIO(raw_bytes))
     parts = []
-    for para in document.paragraphs:
-        text = para.text.strip()
+    for block in document.iter_inner_content():
+        if isinstance(block, Table):
+            parts.extend(_table_lines(block))  # 每行一段，切分时尽量不拆开同一行
+            continue
+        text = block.text.strip()
         if not text:
             continue
-        style_name = (para.style.name or "") if para.style else ""
-        if style_name.startswith("Heading"):
-            digits = "".join(ch for ch in style_name if ch.isdigit())
-            level = min(max(int(digits) if digits else 1, 1), 6)
-            parts.append("#" * level + " " + text)
-        else:
-            parts.append(text)
+        style_name = (block.style.name or "") if block.style else ""
+        level = _heading_level(style_name)
+        parts.append("#" * level + " " + text if level else text)
     return "\n\n".join(parts)
 
 
@@ -71,6 +131,7 @@ def normalize_text(text: str) -> str:
     与旧版不同：保留单个空行，以便按段落切分（旧版会删掉所有空行）。
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("﻿", "")  # 残留的 BOM 会让行首的 Markdown 标题识别失败
     text = "\n".join(line.rstrip() for line in text.split("\n"))
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
