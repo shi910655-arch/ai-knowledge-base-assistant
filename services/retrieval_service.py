@@ -85,8 +85,14 @@ def retrieve_top_k(question: str, chunks: List[Dict[str, str]], top_k: int = 3) 
 
     bm25_raw = _bm25_scores(question, chunks)
 
+    vector_raw = None
     if embedding_service.is_available():
-        vector_raw = _vector_scores(question, chunks)
+        try:
+            vector_raw = _vector_scores(question, chunks)
+        except embedding_service.EmbeddingUnavailable:
+            vector_raw = None  # 模型加载失败：本次及之后都退回纯 BM25
+
+    if vector_raw is not None:
         combined = BM25_WEIGHT * _normalize(bm25_raw) + VECTOR_WEIGHT * _normalize(vector_raw)
     else:
         vector_raw = np.zeros(len(chunks))

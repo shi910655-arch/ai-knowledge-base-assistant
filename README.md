@@ -14,8 +14,9 @@
 - **真实大模型生成**：把检索片段作为上下文传给 Claude，生成「简要结论 / 依据摘要 / 建议下一步」；无 API Key 时回退 Mock
 - **相关度门槛防幻觉**：检索不到足够相关的内容时，直接回答「文档中未找到相关内容」，不编造依据
 - 展示引用来源片段与相关分数，便于人工复核
-- 支持最近 10 条问答历史
+- 支持最近 10 条问答历史（只保存在当前浏览器会话中，不写入磁盘；部署后多人访问时互相看不到）
 - 支持导出当前问答结果为 Markdown 文件
+- 文件损坏、加密或没有文字（扫描版 PDF）时跳过并提示，不影响其他文件
 
 ## 检索与生成流程
 
@@ -40,7 +41,7 @@
 - 文档解析：pypdf（PDF）、python-docx（Word）
 - 检索：jieba 分词、rank_bm25、sentence-transformers（`BAAI/bge-small-zh-v1.5`）、numpy
 - 生成：anthropic 官方 SDK（`claude-opus-4-8`，结构化输出）
-- 存储与导出：JSON 本地历史、Markdown 导出
+- 历史与导出：会话内历史（`st.session_state`）、Markdown 导出
 
 ## 项目结构
 
@@ -54,10 +55,6 @@ ai-knowledge-base-assistant/
 │  ├─ retrieval_service.py    # BM25 + 向量混合检索、相关度门槛
 │  ├─ embedding_service.py    # bge 本地向量模型（懒加载 + 缓存 + 降级）
 │  └─ answer_service.py       # 真实大模型生成 + Mock 回退
-├─ utils/
-│  └─ storage.py
-├─ data/
-│  └─ history.json
 ├─ eval/
 │  ├─ eval_set.json           # 检索评测用例（问题→期望关键词/来源）
 │  └─ evaluate.py             # 评测脚本，算命中率与拒答准确率
@@ -74,7 +71,7 @@ ai-knowledge-base-assistant/
 pip install -r requirements.txt
 ```
 
-> 首次运行会自动下载 bge 向量模型（约 100MB）。`sentence-transformers` 依赖 PyTorch，包较大；因已做降级处理，资源受限时也可只跑 BM25 + Mock。
+> 首次运行会自动下载 bge 向量模型（约 100MB）。`sentence-transformers` 依赖 PyTorch，包较大；因已做降级处理，资源受限时也可只跑 BM25 + Mock。模型下载或加载失败（如访问不了 Hugging Face）时，检索自动退回纯 BM25，页面会在引用来源上方注明；国内网络可设置 `HF_ENDPOINT` 指向可用的镜像。
 
 启动项目：
 

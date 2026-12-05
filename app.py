@@ -1,5 +1,9 @@
+import html
+from datetime import datetime
+
 import streamlit as st
 
+from services import embedding_service
 from services.document_service import (
     read_uploaded_file,
     split_text_into_chunks,
@@ -7,7 +11,9 @@ from services.document_service import (
 from services.retrieval_service import retrieve_top_k
 from services.answer_service import generate_answer, build_markdown_answer
 from services.answer_service import MODEL as ANSWER_MODEL, _llm_enabled
-from utils.storage import save_qa_record, load_history
+
+# 每个浏览器会话只保留最近这么多条问答，不落盘、不与其他访问者共享
+HISTORY_LIMIT = 10
 
 
 st.set_page_config(
@@ -281,12 +287,21 @@ def render_value_card(title: str, body: str) -> None:
     )
 
 
+def html_text(text: str) -> str:
+    """把文档内容、模型输出或文件名转成可安全拼进 HTML 的文本。
+
+    先转义 < > & 等字符，防止被当成 HTML 标签渲染；再把换行换成 <br>，
+    否则内容里的空行会提前结束 HTML 块，后半段排版错乱。
+    """
+    return html.escape(str(text)).replace("\n", "<br>")
+
+
 def render_answer_block(title: str, content: str) -> None:
     st.markdown(
         f"""
         <div class="answer-block">
             <h4>{title}</h4>
-            <p>{content}</p>
+            <p>{html_text(content)}</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -305,6 +320,8 @@ if "answer" not in st.session_state:
     st.session_state.answer = None
 if "question" not in st.session_state:
     st.session_state.question = ""
+if "history" not in st.session_state:
+    st.session_state.history = []
 
 
 st.markdown(
@@ -409,43 +426,59 @@ with input_col:
         help="可一次选择多个公司制度、项目说明、培训资料等文档，跨文档统一检索。",
     )
 
-    # 用「文件名+大小」做签名，仅在上传集合变化时重新解析，避免每次交互重复切分
+    # 用「文件名+大小」做签名，仅在上传集合变化时重新解析，避免每次交互重复切分。
+    # 文件被全部移除时签名变为空列表，同样会走到这里，把旧知识片段清掉。
     signature = [(f.name, f.size) for f in uploaded_files]
-    if uploaded_files and signature != st.session_state.get("upload_signature"):
+    if signature != st.session_state.get("upload_signature", []):
+        st.session_state.upload_signature = signature
+        st.session_state.answer = None
+        st.session_state.retrieved_chunks = []
+
         all_chunks = []
         total_chars = 0
         names = []
+        failed = []      # 解析出错的文件（损坏、加密等）
+        empty = []       # 解析成功但没有文字的文件（如扫描版 PDF）
         for uploaded_file in uploaded_files:
-            text = read_uploaded_file(uploaded_file)
+            try:
+                text = read_uploaded_file(uploaded_file)
+            except Exception as error:
+                failed.append(f"{uploaded_file.name}（{type(error).__name__}）")
+                continue
+            if not text.strip():
+                empty.append(uploaded_file.name)
+                continue
             total_chars += len(text)
             names.append(uploaded_file.name)
             for chunk in split_text_into_chunks(text):
                 chunk["source"] = uploaded_file.name  # 标记片段来源文档
                 all_chunks.append(chunk)
 
-        label = (
-            f"{len(names)} 个文档：{', '.join(names)}"
-            if len(names) > 1
-            else (names[0] if names else "未命名文档")
-        )
         st.session_state.chunks = all_chunks
-        st.session_state.doc_stats = {
-            "filename": label,
-            "char_count": str(total_chars),
-            "chunk_count": str(len(all_chunks)),
-        }
-        st.session_state.upload_signature = signature
-        st.session_state.answer = None
-        st.session_state.retrieved_chunks = []
+        if names:
+            label = f"{len(names)} 个文档：{', '.join(names)}" if len(names) > 1 else names[0]
+            st.session_state.doc_stats = {
+                "filename": label,
+                "char_count": str(total_chars),
+                "chunk_count": str(len(all_chunks)),
+            }
+            st.success(f"已解析 {len(names)} 个文档，共切出 {len(all_chunks)} 个知识片段。")
+        else:
+            st.session_state.doc_stats = None
 
-        st.success(f"已解析 {len(names)} 个文档，共切出 {len(all_chunks)} 个知识片段。")
+        if failed:
+            st.warning("以下文件无法解析，已跳过（可能已损坏或加密）：" + "、".join(failed))
+        if empty:
+            st.warning(
+                "以下文件没有读到文字，已跳过（扫描版 PDF 需要先做 OCR）：" + "、".join(empty)
+            )
 
     if st.session_state.doc_stats:
         stats = st.session_state.doc_stats
         st.markdown(
             f"""
             <div class="doc-card">
-                <b>当前文档：</b>{stats["filename"]}<br>
+                <b>当前文档：</b>{html_text(stats["filename"])}<br>
                 <b>字数：</b>{stats["char_count"]}　
                 <b>知识片段：</b>{stats["chunk_count"]}
             </div>
@@ -481,14 +514,16 @@ with input_col:
         st.session_state.retrieved_chunks = retrieved_chunks
         st.session_state.answer = answer
 
-        save_qa_record(
+        # 历史只存在当前会话里：部署后多人访问时，彼此看不到对方的问题和答案
+        st.session_state.history.insert(
+            0,
             {
                 "question": question.strip(),
-                "answer": answer,
-                "chunks": retrieved_chunks,
-                "document": st.session_state.doc_stats,
-            }
+                "conclusion": answer.get("conclusion", ""),
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            },
         )
+        del st.session_state.history[HISTORY_LIMIT:]
 
         st.success("已完成检索并生成回答。")
 
@@ -497,18 +532,18 @@ with input_col:
 
     st.markdown("### 最近问答")
     st.markdown('<div class="history-card">', unsafe_allow_html=True)
-    history = load_history()
+    history = st.session_state.history
     if not history:
-        st.caption("暂无历史记录。")
+        st.caption("暂无历史记录（仅保存在当前会话中）。")
     else:
         for index, item in enumerate(history[:5], start=1):
-            title = item.get("question", "未命名问题")[:24]
-            with st.expander(f"{index}. {title}"):
+            title = item.get("question", "") or "未命名问题"
+            with st.expander(f"{index}. {title[:24]}"):
                 st.caption(item.get("created_at", ""))
                 st.markdown("**问题**")
                 st.write(item.get("question", ""))
                 st.markdown("**简要结论**")
-                st.write(item.get("answer", {}).get("conclusion", ""))
+                st.write(item.get("conclusion", ""))
     st.markdown("</div>", unsafe_allow_html=True)
 
 with output_col:
@@ -543,6 +578,9 @@ with output_col:
         )
 
         st.markdown("### 引用来源")
+        vector_reason = embedding_service.unavailable_reason()
+        if vector_reason:
+            st.caption(f"本次检索只用了 BM25 关键词匹配：{vector_reason}。")
         for index, chunk in enumerate(chunks, start=1):
             source = chunk.get("source", "")
             title = f"引用片段 {index}"

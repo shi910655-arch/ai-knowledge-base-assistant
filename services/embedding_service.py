@@ -18,28 +18,48 @@ MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 
 _model = None            # 懒加载的模型实例
-_available = None        # 是否安装了依赖（None=未检测）
+_available = None        # 向量检索是否可用（None=未检测）
+_unavailable_reason = "" # 不可用的原因，供界面提示
 _cache = {}              # {文本: 向量}，避免重复编码同一段文字
 
 
+class EmbeddingUnavailable(RuntimeError):
+    """向量模型无法加载（如下载失败），调用方应退回纯 BM25。"""
+
+
 def is_available() -> bool:
-    """检测运行环境是否装了 sentence-transformers。"""
-    global _available
+    """向量检索是否可用：装了 sentence-transformers，且模型没有加载失败过。"""
+    global _available, _unavailable_reason
     if _available is None:
         try:
             import sentence_transformers  # noqa: F401
             _available = True
         except Exception:
             _available = False
+            _unavailable_reason = "未安装 sentence-transformers"
     return _available
 
 
+def unavailable_reason() -> str:
+    """向量检索不可用的原因；可用时为空字符串。"""
+    return "" if is_available() else _unavailable_reason
+
+
 def _get_model():
-    """首次调用时加载模型（约 100MB，首次会自动下载并缓存到本地）。"""
-    global _model
+    """首次调用时加载模型（约 100MB，首次会自动下载并缓存到本地）。
+
+    下载或加载失败（如访问不了 Hugging Face）时，记下原因并把向量检索标为不可用，
+    之后的检索直接走纯 BM25，不会每次提问都重试下载。
+    """
+    global _model, _available, _unavailable_reason
     if _model is None:
-        from sentence_transformers import SentenceTransformer
-        _model = SentenceTransformer(MODEL_NAME)
+        try:
+            from sentence_transformers import SentenceTransformer
+            _model = SentenceTransformer(MODEL_NAME)
+        except Exception as error:
+            _available = False
+            _unavailable_reason = f"向量模型加载失败（{type(error).__name__}）"
+            raise EmbeddingUnavailable(_unavailable_reason) from error
     return _model
 
 
