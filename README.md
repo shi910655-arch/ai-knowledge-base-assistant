@@ -11,7 +11,7 @@
 - 支持**同时上传多个** TXT / MD / PDF / DOCX 文档，跨文档统一检索，引用标明来源
 - 自动解析并按结构切分为知识片段（Word 标题样式会转成层级面包屑，支持中文「标题 1」样式；Word 表格逐行转成「表头：值」文本；TXT/MD 自动识别 UTF-8（含 BOM）、UTF-16、GBK 编码）
 - **混合检索**：BM25（字面）+ bge 向量（语义）加权召回 Top-K 相关片段
-- **真实大模型生成**：把检索片段作为上下文传给 Claude，生成「简要结论 / 依据摘要 / 建议下一步」；无 API Key 时回退 Mock
+- **真实大模型生成**：把检索片段（注明来源文档）作为上下文传给 Claude，生成「简要结论 / 依据摘要 / 建议下一步」并标出引用了哪些片段；无 API Key 或调用失败时回退 Mock
 - **相关度门槛防幻觉**：检索不到足够相关的内容时，直接回答「文档中未找到相关内容」，不编造依据
 - 展示引用来源片段与相关分数，便于人工复核；标出哪些片段被回答引用、哪些因相关度不足未作为依据（只有过了门槛的片段才会交给大模型）
 - 支持最近 10 条问答历史（只保存在当前浏览器会话中，不写入磁盘；部署后多人访问时互相看不到）
@@ -40,7 +40,7 @@
 - Python / Streamlit
 - 文档解析：pypdf（PDF）、python-docx（Word）
 - 检索：jieba 分词、rank_bm25、sentence-transformers（`BAAI/bge-small-zh-v1.5`）、numpy
-- 生成：anthropic 官方 SDK（`claude-opus-4-8`，结构化输出）
+- 生成：anthropic 官方 SDK（`claude-opus-5-5`，结构化输出 + 引用片段编号，拒答时服务端自动换备用模型）
 - 历史与导出：会话内历史（`st.session_state`）、Markdown 导出
 
 ## 项目结构
@@ -86,9 +86,14 @@ streamlit run app.py
 
 | 变量 | 作用 |
 |---|---|
-| `ANTHROPIC_API_KEY` | 设置后启用真实 Claude 生成；不设则用 Mock 演示 |
-| `KB_MODEL` | 覆盖默认模型（默认 `claude-opus-4-8`） |
+| `ANTHROPIC_API_KEY` | 设置后启用真实 Claude 生成；不设则用 Mock 演示（也认 `ANTHROPIC_AUTH_TOKEN`） |
+| `KB_USE_LLM=1` | 已用 `ant auth login` 登录、没有设置 API Key 时，用它启用真实大模型 |
+| `KB_MODEL` | 覆盖默认模型（默认 `claude-opus-5-5`；也可用 `claude-sonnet-5-5`、`claude-haiku-5-5` 等） |
+| `KB_EFFORT` | 思考深度 `low` / `medium` / `high` / `xhigh` / `max`（默认 `medium`） |
+| `KB_TIMEOUT` | 单次请求超时秒数（默认 60） |
 | `KB_FORCE_MOCK=1` | 强制使用 Mock，便于离线演示 |
+
+大模型调用失败时（Key 无效、限流、超时、断网、模型拒答或回答被截断），页面会说明原因并回退到本地检索摘要，详细错误只写入日志。
 
 ## 如何测试
 

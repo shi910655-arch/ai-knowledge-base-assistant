@@ -1,6 +1,9 @@
-import os
 import json
+import logging
+import os
 from typing import List, Dict
+
+logger = logging.getLogger(__name__)
 
 
 # 大模型只允许返回这些字段：前三个接住前端的三段式展示（结论/依据/下一步），
@@ -44,37 +47,95 @@ def _format_context(chunks: List[Dict[str, str]]) -> str:
         for i, chunk in enumerate(chunks, start=1)
     )
 
-# 默认用最新的 Claude Opus 4.8；可用环境变量 KB_MODEL 覆盖。
-MODEL = os.getenv("KB_MODEL", "claude-opus-4-8")
+
+# 默认用 Claude Opus 5.5；可用环境变量 KB_MODEL 覆盖（如 claude-sonnet-5-5、claude-haiku-5-5）。
+MODEL = os.getenv("KB_MODEL", "claude-opus-5-5")
+# 思考深度（low / medium / high / xhigh / max）：Opus 5.5 的思考始终开启，effort 决定想多深、
+# 花多少 token。依据现成片段作答用 medium 即可（也是 Opus 5.5 的默认值），这里显式写出。
+EFFORT = os.getenv("KB_EFFORT", "medium")
+# 单次请求超时（秒）。SDK 默认 10 分钟，网络出问题时页面会一直卡着。
+TIMEOUT_SECONDS = float(os.getenv("KB_TIMEOUT", "60"))
+# 思考也计入 max_tokens，给足余量，避免回答被截断成不完整的 JSON。
+MAX_TOKENS = 16000
+
+
+class AnswerUnavailable(Exception):
+    """大模型这次没能给出可用的回答；异常信息是给用户看的原因。"""
 
 
 def _llm_enabled() -> bool:
-    """有 API key 且未强制 Mock 时，走真实大模型。"""
+    """有凭证且未强制 Mock 时，走真实大模型。
+
+    认 ANTHROPIC_API_KEY 和 ANTHROPIC_AUTH_TOKEN；用 `ant auth login` 登录的，
+    设 KB_USE_LLM=1 即可启用（SDK 会自动读取登录信息）。
+    """
     if os.getenv("KB_FORCE_MOCK") == "1":
         return False
-    return bool(os.getenv("ANTHROPIC_API_KEY"))
+    if os.getenv("KB_USE_LLM") == "1":
+        return True
+    return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN"))
 
 
 def _generate_llm_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[str, str]:
-    """把检索到的片段作为上下文传给 Claude，生成结构化回答。"""
+    """把检索到的片段作为上下文传给 Claude，生成结构化回答。
+
+    调用失败、被拒答或回答被截断时抛 AnswerUnavailable，异常信息是给用户看的原因。
+    """
     import anthropic
 
     context = _format_context(chunks)
-    client = anthropic.Anthropic()
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=1024,
-        system=SYSTEM_PROMPT,
-        output_config={"format": {"type": "json_schema", "schema": ANSWER_SCHEMA}},
-        messages=[
-            {
-                "role": "user",
-                "content": f"以下是检索到的资料：\n{context}\n\n请回答问题：{question}",
-            }
-        ],
-    )
-    text = next(block.text for block in response.content if block.type == "text")
-    answer = json.loads(text)
+    client = anthropic.Anthropic(timeout=TIMEOUT_SECONDS, max_retries=1)
+    try:
+        response = client.beta.messages.create(
+            model=MODEL,
+            max_tokens=MAX_TOKENS,
+            system=SYSTEM_PROMPT,
+            output_config={
+                "effort": EFFORT,
+                "format": {"type": "json_schema", "schema": ANSWER_SCHEMA},
+            },
+            # 模型因安全策略拒答时，由服务端换用该模型默认的备用模型重试；
+            # 不支持备用模型的模型会照常只用自己作答。
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"以下是检索到的资料：\n{context}\n\n请回答问题：{question}",
+                }
+            ],
+        )
+    # 先列具体的错误类型，再兜底：超时是连接错误的子类，要排在前面
+    except anthropic.AuthenticationError as error:
+        raise AnswerUnavailable("API Key 无效或已过期") from error
+    except anthropic.PermissionDeniedError as error:
+        raise AnswerUnavailable(f"当前凭证无权调用 {MODEL}") from error
+    except anthropic.NotFoundError as error:
+        raise AnswerUnavailable(f"模型 {MODEL} 不存在，请检查 KB_MODEL") from error
+    except anthropic.RateLimitError as error:
+        raise AnswerUnavailable("请求太频繁或额度不足，请稍后再试") from error
+    except anthropic.BadRequestError as error:
+        # error.message 里还带着状态码和请求 ID，给用户只看 API 返回的那句说明
+        body = error.body if isinstance(error.body, dict) else {}
+        detail = (body.get("error") or {}).get("message") or "请检查 KB_MODEL / KB_EFFORT"
+        raise AnswerUnavailable(f"请求参数有误：{detail[:120]}") from error
+    except anthropic.APIStatusError as error:
+        raise AnswerUnavailable(f"Claude API 返回错误（HTTP {error.status_code}）") from error
+    except anthropic.APITimeoutError as error:
+        raise AnswerUnavailable(f"请求超过 {TIMEOUT_SECONDS:.0f} 秒未完成") from error
+    except anthropic.APIConnectionError as error:
+        raise AnswerUnavailable("连不上 Claude API，请检查网络") from error
+
+    # 先看停止原因再读内容：被拒答或被截断时，正文不是完整的 JSON
+    if response.stop_reason == "refusal":
+        raise AnswerUnavailable("模型基于安全策略拒绝回答这个问题")
+    if response.stop_reason == "max_tokens":
+        raise AnswerUnavailable("回答超出长度上限被截断")
+    text = next((block.text for block in response.content if block.type == "text"), "")
+    try:
+        answer = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise AnswerUnavailable("模型返回的内容不是有效的 JSON") from error
     # 把模型给的片段编号（从 1 开始）换成片段标识，越界或重复的编号丢掉
     cited = []
     for number in answer.get("cited_chunks", []):
@@ -111,12 +172,15 @@ def generate_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[str, st
     if _llm_enabled():
         try:
             return _generate_llm_answer(question, relevant)
-        except Exception as error:  # 网络/鉴权/解析等任何异常都优雅降级
-            fallback = generate_mock_answer(question, relevant)
-            fallback["conclusion"] = (
-                f"（大模型调用失败，已回退本地 Mock：{error}）" + fallback["conclusion"]
-            )
-            return fallback
+        except AnswerUnavailable as error:
+            reason = str(error)
+            logger.warning("大模型调用失败，回退本地 Mock：%s", reason, exc_info=error.__cause__)
+        except Exception:  # 未预料的错误也不让页面崩掉；详细信息只写日志，不展示给用户
+            reason = "调用时出现未预期的错误"
+            logger.exception("大模型调用出现未预期的错误，回退本地 Mock")
+        fallback = generate_mock_answer(question, relevant)
+        fallback["conclusion"] = f"（大模型暂不可用：{reason}。以下为本地检索摘要）" + fallback["conclusion"]
+        return fallback
 
     return generate_mock_answer(question, relevant)
 
