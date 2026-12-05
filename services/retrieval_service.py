@@ -1,3 +1,4 @@
+import math
 import re
 from typing import List, Dict
 
@@ -6,6 +7,21 @@ import jieba
 from rank_bm25 import BM25Okapi
 
 from services import embedding_service
+
+
+class _BM25(BM25Okapi):
+    """BM25Okapi，但 IDF 换成 Lucene 的写法：log(1 + (N - n + 0.5) / (n + 0.5))，恒为正。
+
+    rank_bm25 原版的 IDF 是 log((N - n + 0.5) / (n + 0.5))：一个词恰好出现在一半片段里时为 0，
+    超过一半时只给一个很小的兜底值。知识库片段少时，“报销”“AI”这类关键词常因此失去作用，
+    纯 BM25 模式下的相关度门槛（BM25 > 0）也会把能回答的问题拒掉。
+    没有直接用 rank_bm25 的 BM25Plus：它给每个片段都加一个常数分，
+    “不含任何查询词的片段得 0 分”就不成立了，而门槛依赖这一点。
+    """
+
+    def _calc_idf(self, nd):
+        for word, freq in nd.items():
+            self.idf[word] = math.log(1 + (self.corpus_size - freq + 0.5) / (freq + 0.5))
 
 
 # 常见中文停用词 + 标点，切词后过滤掉，避免“的/是/公司”这类高频词干扰排序。
@@ -53,7 +69,7 @@ def _bm25_scores(question: str, chunks: List[Dict[str, str]]) -> np.ndarray:
     query_tokens = tokenize(question)
     if not query_tokens or not any(corpus_tokens):
         return np.zeros(len(chunks))
-    bm25 = BM25Okapi(corpus_tokens)
+    bm25 = _BM25(corpus_tokens)
     return np.asarray(bm25.get_scores(query_tokens), dtype=np.float64)
 
 

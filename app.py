@@ -8,8 +8,8 @@ from services.document_service import (
     read_uploaded_file,
     split_text_into_chunks,
 )
-from services.retrieval_service import retrieve_top_k
-from services.answer_service import generate_answer, build_markdown_answer
+from services.retrieval_service import is_relevant, retrieve_top_k
+from services.answer_service import build_markdown_answer, chunk_key, generate_answer
 from services.answer_service import MODEL as ANSWER_MODEL, _llm_enabled
 
 # 每个浏览器会话只保留最近这么多条问答，不落盘、不与其他访问者共享
@@ -581,9 +581,16 @@ with output_col:
         vector_reason = embedding_service.unavailable_reason()
         if vector_reason:
             st.caption(f"本次检索只用了 BM25 关键词匹配：{vector_reason}。")
+        cited = set(answer.get("cited_chunks", []))
         for index, chunk in enumerate(chunks, start=1):
             source = chunk.get("source", "")
-            title = f"引用片段 {index}"
+            if chunk_key(chunk) in cited:
+                mark = "✅ 被回答引用｜"
+            elif not is_relevant(chunk):
+                mark = "⚪ 相关度不足，未作为依据｜"
+            else:
+                mark = ""
+            title = f"{mark}引用片段 {index}"
             if source:
                 title += f"｜{source}"
             title += f"｜{chunk.get('chunk_id', '')}｜相关分数 {chunk.get('score', '')}"

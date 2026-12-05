@@ -3,15 +3,22 @@ import json
 from typing import List, Dict
 
 
-# 大模型只允许返回这三个字段，正好接住前端的三段式展示（结论/依据/下一步）。
+# 大模型只允许返回这些字段：前三个接住前端的三段式展示（结论/依据/下一步），
+# cited_chunks 标出实际用到的片段，界面据此高亮“被回答引用”的来源。
+# （Claude 自带的 Citations 引用功能不能和结构化输出同时用，所以放在 schema 里。）
 ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
         "conclusion": {"type": "string", "description": "简要结论，直接回答问题"},
-        "evidence": {"type": "string", "description": "依据摘要，指出结论来自哪些资料内容"},
+        "evidence": {"type": "string", "description": "依据摘要，指出结论来自哪份文档的哪些内容"},
         "next_step": {"type": "string", "description": "建议下一步或人工复核提示"},
+        "cited_chunks": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "回答实际依据的资料片段编号（【资料片段N】中的 N）；没有依据时为空数组",
+        },
     },
-    "required": ["conclusion", "evidence", "next_step"],
+    "required": ["conclusion", "evidence", "next_step", "cited_chunks"],
     "additionalProperties": False,
 }
 
@@ -19,9 +26,23 @@ ANSWER_SCHEMA = {
 SYSTEM_PROMPT = (
     "你是企业知识库问答助手。只能依据用户提供的【资料片段】回答问题，"
     "不得编造资料中不存在的内容。若资料无法回答，请在 conclusion 中明确说明"
-    "“文档中未找到相关依据”。evidence 要引用资料中的关键信息，next_step 给出"
-    "人工复核或补充资料的建议。全部用简体中文。"
+    "“文档中未找到相关依据”。evidence 要引用资料中的关键信息并注明出自哪份文档，"
+    "next_step 给出人工复核或补充资料的建议，cited_chunks 列出实际用到的片段编号。"
+    "全部用简体中文。"
 )
+
+
+def chunk_key(chunk: Dict[str, str]) -> str:
+    """片段的唯一标识：多文档时各文档的片段编号会重复，所以带上来源文件名。"""
+    return f"{chunk.get('source', '')}|{chunk.get('chunk_id', '')}"
+
+
+def _format_context(chunks: List[Dict[str, str]]) -> str:
+    """把片段拼成上下文，每段注明编号和来源文档，模型才能说清依据出自哪份文件。"""
+    return "\n\n".join(
+        f"【资料片段{i}】来源：{chunk.get('source') or '未命名文档'}\n{chunk.get('text', '')}"
+        for i, chunk in enumerate(chunks, start=1)
+    )
 
 # 默认用最新的 Claude Opus 4.8；可用环境变量 KB_MODEL 覆盖。
 MODEL = os.getenv("KB_MODEL", "claude-opus-4-8")
@@ -38,9 +59,7 @@ def _generate_llm_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[st
     """把检索到的片段作为上下文传给 Claude，生成结构化回答。"""
     import anthropic
 
-    context = "\n\n".join(
-        f"[资料片段{i}] {chunk.get('text', '')}" for i, chunk in enumerate(chunks, start=1)
-    )
+    context = _format_context(chunks)
     client = anthropic.Anthropic()
     response = client.messages.create(
         model=MODEL,
@@ -55,7 +74,16 @@ def _generate_llm_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[st
         ],
     )
     text = next(block.text for block in response.content if block.type == "text")
-    return json.loads(text)
+    answer = json.loads(text)
+    # 把模型给的片段编号（从 1 开始）换成片段标识，越界或重复的编号丢掉
+    cited = []
+    for number in answer.get("cited_chunks", []):
+        if isinstance(number, int) and 1 <= number <= len(chunks):
+            key = chunk_key(chunks[number - 1])
+            if key not in cited:
+                cited.append(key)
+    answer["cited_chunks"] = cited
+    return answer
 
 
 def generate_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[str, str]:
@@ -70,24 +98,27 @@ def generate_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[str, st
     # 既避免把无关内容当证据（防幻觉），也省掉一次无意义的大模型调用。
     from services import retrieval_service
 
-    if not retrieval_service.has_relevant(chunks):
+    # 只把过了门槛的片段交给模型：Top-K 里混着的低相关片段不当作依据
+    relevant = [chunk for chunk in chunks if retrieval_service.is_relevant(chunk)]
+    if not relevant:
         return {
             "conclusion": "文档中未找到与该问题相关的内容。",
             "evidence": "检索到的片段与问题相关度过低，未作为回答依据。",
             "next_step": "请换一种说法提问，或上传包含相关内容的文档后重试。",
+            "cited_chunks": [],
         }
 
     if _llm_enabled():
         try:
-            return _generate_llm_answer(question, chunks)
+            return _generate_llm_answer(question, relevant)
         except Exception as error:  # 网络/鉴权/解析等任何异常都优雅降级
-            fallback = generate_mock_answer(question, chunks)
+            fallback = generate_mock_answer(question, relevant)
             fallback["conclusion"] = (
                 f"（大模型调用失败，已回退本地 Mock：{error}）" + fallback["conclusion"]
             )
             return fallback
 
-    return generate_mock_answer(question, chunks)
+    return generate_mock_answer(question, relevant)
 
 
 def generate_mock_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[str, str]:
@@ -100,6 +131,7 @@ def generate_mock_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[st
             "conclusion": "请输入问题后再生成回答。",
             "evidence": "当前没有可用问题。",
             "next_step": "上传文档并输入与文档内容相关的问题。",
+            "cited_chunks": [],
         }
 
     if not chunks:
@@ -107,6 +139,7 @@ def generate_mock_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[st
             "conclusion": "当前没有检索到可用文档片段。",
             "evidence": "请先上传 TXT 或 MD 文档。",
             "next_step": "上传资料后重新提问。",
+            "cited_chunks": [],
         }
 
     best_chunk = chunks[0].get("text", "").replace("\n", " ")
@@ -130,6 +163,7 @@ def generate_mock_answer(question: str, chunks: List[Dict[str, str]]) -> Dict[st
         "conclusion": conclusion,
         "evidence": evidence,
         "next_step": next_step,
+        "cited_chunks": [chunk_key(chunks[0])],  # Mock 只用了最相关的一个片段
     }
 
 
@@ -155,11 +189,13 @@ def build_markdown_answer(question: str, answer: Dict[str, str], chunks: List[Di
         "## 引用来源",
     ]
 
+    cited = set(answer.get("cited_chunks", []))
     for index, chunk in enumerate(chunks, start=1):
         lines.extend(
             [
                 "",
-                f"### 引用片段 {index}",
+                f"### 引用片段 {index}" + ("（被回答引用）" if chunk_key(chunk) in cited else ""),
+                f"- 来源文档：{chunk.get('source', '') or '未命名文档'}",
                 f"- 片段编号：{chunk.get('chunk_id', '')}",
                 f"- 相关分数：{chunk.get('score', '')}",
                 "",
