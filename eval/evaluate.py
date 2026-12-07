@@ -59,12 +59,14 @@ def pct(hits, total):
     return f"{hits}/{total} = {hits / total:.0%}" if total else "-"
 
 
-def main():
-    with open(os.path.join(os.path.dirname(__file__), "eval_set.json"), encoding="utf-8") as f:
+def evaluate(verbose=True):
+    """跑一遍评测集，返回 {用例类型: {指标: 计数}}；verbose 时逐条打印。"""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_set.json"), encoding="utf-8") as f:
         spec = json.load(f)
 
     chunks = load_chunks(spec["docs"])
-    print(f"文档 {len(spec['docs'])} 个，切出片段 {len(chunks)} 个，用例 {len(spec['cases'])} 条\n")
+    log = print if verbose else (lambda *args, **kwargs: None)
+    log(f"文档 {len(spec['docs'])} 个，切出片段 {len(chunks)} 个，用例 {len(spec['cases'])} 条\n")
 
     stats = defaultdict(lambda: defaultdict(int))
     for case in spec["cases"]:
@@ -76,7 +78,7 @@ def main():
 
         if kind in UNANSWERABLE:
             s["refused"] += int(not passed)
-            print(f"[{kind}] {'✓ 拒答' if not passed else '✗ 放行'}  {question}")
+            log(f"[{kind}] {'✓ 拒答' if not passed else '✗ 放行'}  {question}")
             continue
 
         keyword = case["expect_keyword"]
@@ -90,12 +92,17 @@ def main():
         if case.get("expect_source"):
             s["src_total"] += 1
             s["src"] += int(src_ok)
-        print(
+        log(
             f"[{kind}] {'✓' if hit3 else '✗'}  {question}  (期望含“{keyword}”，"
             f"Top1={'中' if hit1 else '否'}，来源={'对' if src_ok else '错'}，"
             f"门槛={'放行' if passed else '误拒'})"
         )
 
+    return stats
+
+
+def main():
+    stats = evaluate()
     mode = (
         "BM25 + 向量混合检索"
         if embedding_service.is_available()

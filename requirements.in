@@ -1,0 +1,11 @@
+# 直接依赖（写版本下限）。改完这里后，运行下面的命令重新生成锁定版本的 requirements.txt：
+#   uv pip compile requirements.in --universal --python-version 3.12 -o requirements.txt
+
+streamlit>=1.33.0
+jieba>=0.42.1
+rank_bm25>=0.2.2
+numpy>=1.26
+sentence-transformers>=2.6.0
+openai>=1.40
+pypdf>=4.0
+python-docx>=1.1

@@ -240,14 +240,3 @@ def split_text_into_chunks(text: str, chunk_size: int = 300, overlap: int = 60) 
             index += 1
 
     return chunks
-
-
-def get_document_stats(filename: str, text: str, chunks: List[Dict[str, str]]) -> Dict[str, str]:
-    """
-    Return basic document statistics.
-    """
-    return {
-        "filename": filename or "未命名文档",
-        "char_count": str(len(text)),
-        "chunk_count": str(len(chunks)),
-    }

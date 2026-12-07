@@ -1,5 +1,7 @@
 # AI企业知识库问答助手
 
+[![测试](https://github.com/shi910655-arch/ai-knowledge-base-assistant/actions/workflows/tests.yml/badge.svg)](https://github.com/shi910655-arch/ai-knowledge-base-assistant/actions/workflows/tests.yml)
+
 一个面向企业内部资料查询、制度问答和文档检索场景的轻量化 AI 应用。
 
 项目把「上传资料 → 文本切分 → **混合检索** → **大模型生成** → 来源展示」的知识库问答流程工具化，完整落地了 RAG（检索增强生成）的核心链路，并做了相关度门槛与优雅降级，兼顾效果与可演示性。
@@ -48,7 +50,8 @@
 ```text
 ai-knowledge-base-assistant/
 ├─ app.py
-├─ requirements.txt
+├─ requirements.in            # 直接依赖（版本下限）
+├─ requirements.txt           # 由 requirements.in 生成的锁定版本，安装用这个
 ├─ README.md
 ├─ services/
 │  ├─ document_service.py     # 文档解析与切分
@@ -58,6 +61,8 @@ ai-knowledge-base-assistant/
 ├─ eval/
 │  ├─ eval_set.json           # 检索评测用例（问题→期望关键词/来源）
 │  └─ evaluate.py             # 评测脚本，算命中率与拒答准确率
+├─ tests/                     # 自动化测试（unittest，不联网、不调用付费 API）
+├─ .github/workflows/tests.yml # 推送和 PR 时自动跑测试
 └─ sample_docs/                # 5 份虚构的公司制度，供演示和评测
    ├─ company_ai_policy.md
    ├─ hr_reimbursement_policy.md
@@ -68,13 +73,19 @@ ai-knowledge-base-assistant/
 
 ## 运行方式
 
-安装依赖：
+需要 Python 3.12 或更高版本。安装依赖（`requirements.txt` 锁定了全部依赖的具体版本，装出来的环境和测试时一致）：
 
 ```bash
 pip install -r requirements.txt
 ```
 
-> 首次运行会自动下载 bge 向量模型（约 100MB）。`sentence-transformers` 依赖 PyTorch，包较大；因已做降级处理，资源受限时也可只跑 BM25 + Mock。模型下载或加载失败（如访问不了 Hugging Face）时，检索自动退回纯 BM25，页面会在引用来源上方注明；国内网络可设置 `HF_ENDPOINT` 指向可用的镜像。
+升级依赖时改 `requirements.in`，再用 [uv](https://docs.astral.sh/uv/) 重新生成锁定文件：
+
+```bash
+uv pip compile requirements.in --universal --python-version 3.12 -o requirements.txt
+```
+
+> 首次运行会自动下载 bge 向量模型（约 100MB）。`sentence-transformers` 依赖 PyTorch，包较大；因已做降级处理，资源受限时也可只跑 BM25 + Mock。模型下载或加载失败（如访问不了 Hugging Face）时，检索自动退回纯 BM25，页面会在引用来源上方注明；下载卡住不动时可以设置 `HF_HUB_DISABLE_XET=1` 改用普通 HTTP 下载；国内网络也可设置 `HF_ENDPOINT` 指向可用的镜像。
 
 启动项目：
 
@@ -96,6 +107,16 @@ streamlit run app.py
 大模型调用失败时（Key 无效、余额不足、限流、超时、断网、回答被截断或被审核拦截），页面会说明原因并回退到本地检索摘要，详细错误只写入日志。
 
 ## 如何测试
+
+### 自动化测试
+
+```bash
+python -m unittest -v
+```
+
+覆盖文档解析（编码识别、Word 表格与标题样式）、BM25 打分与相关度门槛、向量模型加载失败时的降级、DeepSeek 调用（用真实 SDK 加模拟的 HTTP 层，覆盖各种报错和结束原因）、页面流程（Streamlit AppTest：坏文件提示、HTML 转义、引用标记、会话历史），以及检索评测的回归阈值。测试全程不联网、不调用付费 API，也不受本机是否下载了向量模型影响。每次推送到 main 或提 PR 时，GitHub Actions 会自动运行。
+
+### 手动体验
 
 1. 页面上传 `sample_docs/company_ai_policy.md`
 2. 输入相关问题，例如：`使用 AI 工具时哪些敏感信息不能上传？`
@@ -131,7 +152,18 @@ python eval/evaluate.py
 | 无答案-同主题 | – | – | – | 拒答 12% |
 | 无关 | – | – | – | 拒答 100% |
 
-纯 BM25 的门槛是「有字面重叠就算相关」，所以同主题、但文档里没有答案的问题几乎都会被放行，这时要靠大模型按系统提示回答「文档中未找到相关依据」。混合检索模式下运行同一脚本即可得到对应数字。
+BM25 + 向量混合检索模式下的结果：
+
+| 类型 | Top-1 | Top-3 | 来源路由 | 门槛放行 / 拒答 |
+|---|---|---|---|---|
+| 原词 | 100% | 100% | 100% | 放行 100% |
+| 换说法 | 69% | 94% | 81% | 放行 100% |
+| 无答案-同主题 | – | – | – | 拒答 0% |
+| 无关 | – | – | – | 拒答 100% |
+
+向量检索主要改善「换说法」：前三名命中率从 81% 升到 94%，16 条全部放行。
+
+「无答案-同主题」两种模式都基本拒不掉，这是相关度门槛本身的局限：门槛只能判断片段和问题是不是同一个话题，判断不了片段里有没有答案。这 8 个问题和文档的语义相似度在 0.44～0.64 之间，与能回答的问题（0.39～0.81）完全重叠，把门槛调高到能拒掉它们，会同时误拒一半能回答的问题。所以这类问题要靠大模型按系统提示回答「文档中未找到相关依据」；门槛负责挡住无关问题（相似度最高 0.33，门槛 0.40），两者分工。
 
 > 相关度门槛（`VECTOR_RELEVANCE_MIN`、`BM25_RELEVANCE_MIN`）是可调旋钮：调高更保守（少误答、可能漏答），调低更激进。调参时建议另留一部分用例不参与调参，避免对评测集过拟合。
 
