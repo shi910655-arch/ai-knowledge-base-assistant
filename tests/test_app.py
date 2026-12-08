@@ -46,8 +46,19 @@ class AppPageTest(unittest.TestCase):
         self.assertIn("无法解析", warnings)
         self.assertIn("scan.pdf", warnings)
         self.assertIn("没有读到文字", warnings)
-        self.assertTrue(any("已解析 1 个文档" in e.value for e in at.success), [e.value for e in at.success])
+        self.assertTrue(any("已解析 1 个文档" in e.value for e in at.toast), [e.value for e in at.toast])
         self.assertGreater(len(at.session_state["chunks"]), 0)
+
+    def test_file_names_and_questions_escaped_in_sidebar(self):
+        self.uploads.files = [Upload("<i>evil</i>.md", EVIL)]
+        at = self.run_app()
+        at.text_area[0].input("报销<b>多久</b>提交？")
+        at.button[0].click().run()
+        html = "\n".join(str(e.value) for e in at.markdown if getattr(e, "allow_html", False))
+        self.assertIn("&lt;i&gt;evil&lt;/i&gt;.md", html)
+        self.assertIn("报销&lt;b&gt;多久&lt;/b&gt;提交", html)
+        self.assertNotIn("<i>evil", html)
+        self.assertNotIn("<b>多久", html)
 
     def test_ask_cite_history_and_clear(self):
         self.uploads.files = [Upload("evil.md", EVIL)]
@@ -63,7 +74,7 @@ class AppPageTest(unittest.TestCase):
         self.assertNotIn("<img src=x", html)
 
         labels = [e.label for e in at.expander]
-        self.assertTrue(any(label.startswith("✅ 被回答引用") for label in labels), labels)
+        self.assertTrue(any(label.startswith(":green-badge[已引用]") for label in labels), labels)
 
         history = at.session_state["history"]
         self.assertEqual([h["question"] for h in history], ["报销要多久内提交？"])

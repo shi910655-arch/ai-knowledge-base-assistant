@@ -1,9 +1,38 @@
-# Linear / Modern 深色主题：统一 Streamlit 原生控件（按钮/输入框/侧边栏/expander 等）
-# 自定义的环境光晕、玻璃卡、渐变标题等“签名层”由 app.py 注入的 CSS 负责。
+# 配色参照 IELTS-study：浅色、深色两套，默认跟随系统，也可以在右上角菜单 Settings 里切换。
+# Streamlit 原生控件的颜色在这里配置；卡片、标签等自定义样式写在 app.py 里，用 CSS 的 light-dark() 跟着切换。
 [theme]
-base = "dark"
-primaryColor = "#5E6AD2"
-backgroundColor = "#050506"
-secondaryBackgroundColor = "#0e0e13"
-textColor = "#EDEDEF"
-font = "sans serif"
+font = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif"
+baseFontSize = 15
+baseRadius = "10px"
+buttonRadius = "full"
+headingFontWeights = [680, 650, 620, 600, 600, 600]
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.light]
+primaryColor = "#283d60"
+backgroundColor = "#edf0f5"
+secondaryBackgroundColor = "#f3f6fa"
+textColor = "#182233"
+borderColor = "#ced6e3"
+linkColor = "#3b557f"
+
+[theme.light.sidebar]
+backgroundColor = "#dfe5ee"
+secondaryBackgroundColor = "#f3f6fa"
+
+[theme.dark]
+primaryColor = "#c2d3f4"
+backgroundColor = "#171a20"
+secondaryBackgroundColor = "#2a313d"
+textColor = "#f5f7fb"
+borderColor = "#3d4654"
+linkColor = "#b1c7ef"
+
+[theme.dark.sidebar]
+backgroundColor = "#101217"
+secondaryBackgroundColor = "#222730"
+
+[client]
+# 只保留右上角菜单，不显示开发用的 Deploy 按钮
+toolbarMode = "minimal"
